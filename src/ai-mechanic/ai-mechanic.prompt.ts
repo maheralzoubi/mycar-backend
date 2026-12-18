@@ -1,11 +1,25 @@
-import type Anthropic from '@anthropic-ai/sdk';
 import { ChatDto, DtcDto, InspectionDto } from './dto/chat.dto';
+
+/** One content part of a message, in the OpenAI-compatible chat format. */
+export type ChatPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
+/**
+ * One message in the OpenAI-compatible chat format, which Gemini, Groq,
+ * OpenRouter and others all accept: the provider is a configuration choice.
+ */
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string | ChatPart[];
+}
 
 /**
  * The system prompt is the same for every conversation, so it stays a
  * constant: anything that varies (the car, its codes) goes into the first
  * user turn instead, where it is still identical on every later request of
- * the same conversation. That keeps the prompt cache warm across turns.
+ * the same conversation. Providers that cache repeated prefixes can then
+ * reuse it across turns.
  */
 export const SYSTEM_PROMPT = `You are the diagnostic assistant inside a car-owner app used mostly in Saudi Arabia and the Gulf. The owner plugged a Bluetooth OBD-II adapter into their car, the app read its trouble codes, and they are now asking you what those codes mean. You are talking to the owner, not to a mechanic: most have no tools and no technical background, and many are worried about cost or about whether the car is safe to drive.
 
@@ -130,7 +144,7 @@ export class InvalidConversationError extends Error {}
  * first user message, and turns must alternate, starting and ending with
  * the user.
  */
-export function buildMessages(dto: ChatDto): Anthropic.Beta.BetaMessageParam[] {
+export function buildMessages(dto: ChatDto): ChatMessage[] {
   const msgs = dto.messages;
   if (msgs[0].role !== 'user' || msgs[msgs.length - 1].role !== 'user') {
     throw new InvalidConversationError('The conversation must start and end with the user.');
@@ -151,12 +165,12 @@ export function buildMessages(dto: ChatDto): Anthropic.Beta.BetaMessageParam[] {
   }
   return msgs.map((m, i) => {
     // A photo goes before its question, as the API recommends.
-    const blocks: Anthropic.Beta.BetaContentBlockParam[] = [];
+    const blocks: ChatPart[] = [];
     if (i === 0) blocks.push({ type: 'text', text: vehicleReport(dto) });
     if (m.image) {
       blocks.push({
-        type: 'image',
-        source: { type: 'base64', media_type: m.image.mediaType, data: m.image.data },
+        type: 'image_url',
+        image_url: { url: `data:${m.image.mediaType};base64,${m.image.data}` },
       });
     }
     if (blocks.length === 0) return { role: m.role, content: m.content };

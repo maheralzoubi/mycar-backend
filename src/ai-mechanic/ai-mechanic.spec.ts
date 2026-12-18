@@ -1,7 +1,7 @@
-import Anthropic from '@anthropic-ai/sdk';
 import { ConfigService } from '@nestjs/config';
 import {
   buildMessages,
+  ChatPart,
   InvalidConversationError,
   SYSTEM_PROMPT,
   vehicleReport,
@@ -96,7 +96,7 @@ describe('buildMessages', () => {
       }),
     );
     expect(msgs).toHaveLength(3);
-    const first = msgs[0].content as Anthropic.Beta.BetaTextBlockParam[];
+    const first = msgs[0].content as { type: 'text'; text: string }[];
     expect(first[0].text).toContain('<vehicle_report>');
     expect(first[1].text).toBe('Explain my codes');
     expect(msgs[2]).toEqual({ role: 'user', content: 'Can I drive to Jeddah?' });
@@ -128,14 +128,14 @@ describe('buildMessages', () => {
       }),
     );
     expect(msgs[2].content).toEqual([
-      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: '/9j/4AAQ' } },
+      { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,/9j/4AAQ' } },
       { type: 'text', text: 'What is this light?' },
     ]);
     // A photo in the very first turn still comes after the report.
     const first = buildMessages(
       dto({ messages: [{ role: 'user', content: 'What is this?', image }] }),
-    )[0].content as Anthropic.Beta.BetaContentBlockParam[];
-    expect(first.map((b) => b.type)).toEqual(['text', 'image', 'text']);
+    )[0].content as ChatPart[];
+    expect(first.map((b) => b.type)).toEqual(['text', 'image_url', 'text']);
   });
 
   it('rejects a photo from the assistant, and too many photos', () => {
@@ -177,34 +177,37 @@ describe('AiMechanicService', () => {
   const config = (apiKey: string | null) =>
     ({
       get: (key: string) =>
-        ({ 'anthropic.apiKey': apiKey, 'anthropic.model': 'claude-opus-5-5' })[key],
+        ({
+          'ai.apiKey': apiKey,
+          'ai.baseUrl': 'https://ai.test/v1/',
+          'ai.model': 'gemini-flash-lite-latest',
+          'ai.fallbackModel': 'gemini-3.1-flash-lite',
+        })[key],
     }) as unknown as ConfigService;
 
-  /** A client whose stream yields [texts] then ends with [stopReason]. */
-  const fakeClient = (texts: string[], stopReason = 'end_turn', fail?: Error) => {
-    const calls: unknown[] = [];
-    const client = {
-      beta: {
-        messages: {
-          stream: (params: unknown) => {
-            calls.push(params);
-            return {
-              async *[Symbol.asyncIterator]() {
-                for (const text of texts) {
-                  yield { type: 'content_block_delta', delta: { type: 'text_delta', text } };
-                }
-                if (fail) throw fail;
-              },
-              finalMessage: async () => ({
-                stop_reason: stopReason,
-                usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0 },
-              }),
-            };
-          },
+  /** An SSE body as an OpenAI-compatible provider streams it. */
+  const sse = (lines: string[]) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          // Split across chunk boundaries on purpose: lines arrive in pieces.
+          const all = new TextEncoder().encode(lines.map((l) => `${l}\n\n`).join(''));
+          for (let i = 0; i < all.length; i += 7) c.enqueue(all.slice(i, i + 7));
+          c.close();
         },
-      },
-    };
-    return { client, calls };
+      }),
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    );
+  const delta = (content: string, finish: string | null = null) =>
+    `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: finish }] })}`;
+
+  const withFetch = (service: AiMechanicService, respond: () => Response) => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    service.fetchImpl = (async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      return respond();
+    }) as unknown as typeof fetch;
+    return calls;
   };
 
   const collect = async (gen: AsyncGenerator<string>) => {
@@ -213,42 +216,88 @@ describe('AiMechanicService', () => {
     return out;
   };
 
-  it('streams the text and asks for the default model with fallbacks', async () => {
-    const service = new AiMechanicService(config('sk-test'));
-    const { client, calls } = fakeClient(['Cylinder ', '1 misfires.']);
-    (service as unknown as { client: unknown }).client = client;
+  it('streams the text, with the system prompt, model and key it is configured with', async () => {
+    const service = new AiMechanicService(config('free-key'));
+    const calls = withFetch(service, () =>
+      sse([delta('Cylinder '), delta('1 misfires.'), delta('', 'stop'), 'data: [DONE]']),
+    );
 
     expect(await collect(service.reply(dto()))).toEqual(['Cylinder ', '1 misfires.']);
-    expect(calls[0]).toMatchObject({
-      model: 'claude-opus-5-5',
-      system: SYSTEM_PROMPT,
-      fallbacks: 'default',
-      betas: ['server-side-fallback-2026-07-01'],
-      cache_control: { type: 'ephemeral' },
-    });
+    expect(calls[0].url).toBe('https://ai.test/v1/chat/completions');
+    expect((calls[0].init.headers as Record<string, string>).Authorization).toBe(
+      'Bearer free-key',
+    );
+    const body = JSON.parse(calls[0].init.body as string);
+    expect(body).toMatchObject({ model: 'gemini-flash-lite-latest', stream: true });
+    expect(body.messages[0]).toEqual({ role: 'system', content: SYSTEM_PROMPT });
+    expect(body.messages[1].role).toBe('user');
   });
 
-  it('says it is not configured without an API key', async () => {
+  it('says it is not configured without an API key, without calling out', async () => {
     const service = new AiMechanicService(config(null));
+    const calls = withFetch(service, () => sse([]));
+    await expect(collect(service.reply(dto()))).rejects.toMatchObject({
+      failure: 'not_configured',
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('a key the provider rejects reads as not configured (Gemini: 400 "API key not valid")', async () => {
+    const service = new AiMechanicService(config('bad'));
+    withFetch(service, () =>
+      new Response('{"error":{"message":"API key not valid. Please pass a valid API key."}}', {
+        status: 400,
+      }),
+    );
     await expect(collect(service.reply(dto()))).rejects.toMatchObject({
       failure: 'not_configured',
     });
   });
 
-  it('reports a refusal that survived the fallback', async () => {
-    const service = new AiMechanicService(config('sk-test'));
-    (service as unknown as { client: unknown }).client = fakeClient([], 'refusal').client;
+  it('maps the free quota running out (429) to rate_limited', async () => {
+    const service = new AiMechanicService(config('free-key'));
+    withFetch(service, () => new Response('quota', { status: 429 }));
+    await expect(collect(service.reply(dto()))).rejects.toMatchObject({
+      failure: 'rate_limited',
+    });
+  });
+
+  it('reports a reply stopped by the safety filter', async () => {
+    const service = new AiMechanicService(config('free-key'));
+    withFetch(service, () => sse([delta('', 'content_filter'), 'data: [DONE]']));
     await expect(collect(service.reply(dto()))).rejects.toMatchObject({
       failure: 'refused',
     });
   });
 
-  it('maps an API rate limit to rate_limited', async () => {
-    const service = new AiMechanicService(config('sk-test'));
-    const limited = new Anthropic.RateLimitError(429, {}, 'slow down', new Headers());
-    (service as unknown as { client: unknown }).client = fakeClient(['x'], 'end_turn', limited).client;
+  it('a busy model (503) hands over to the fallback model', async () => {
+    const service = new AiMechanicService(config('free-key'));
+    let n = 0;
+    const calls = withFetch(service, () =>
+      n++ === 0
+        ? new Response('high demand', { status: 503 })
+        : sse([delta('ok'), delta('', 'stop'), 'data: [DONE]']),
+    );
+    expect(await collect(service.reply(dto()))).toEqual(['ok']);
+    expect(calls.map((c) => JSON.parse(c.init.body as string).model)).toEqual([
+      'gemini-flash-lite-latest',
+      'gemini-3.1-flash-lite',
+    ]);
+  });
+
+  it('every model busy is unavailable', async () => {
+    const service = new AiMechanicService(config('free-key'));
+    withFetch(service, () => new Response('high demand', { status: 503 }));
     await expect(collect(service.reply(dto()))).rejects.toMatchObject({
-      failure: 'rate_limited',
+      failure: 'unavailable',
+    });
+  });
+
+  it('any other provider error is unavailable', async () => {
+    const service = new AiMechanicService(config('free-key'));
+    withFetch(service, () => new Response('boom', { status: 500 }));
+    await expect(collect(service.reply(dto()))).rejects.toMatchObject({
+      failure: 'unavailable',
     });
   });
 
