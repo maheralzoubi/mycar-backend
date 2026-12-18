@@ -12,6 +12,7 @@ import { DispatchModule } from './dispatch/dispatch.module';
 import { ServiceRequestsModule } from './service-requests/service-requests.module';
 import { AdminModule } from './admin/admin.module';
 import { NotificationsModule } from './notifications/notifications.module';
+import { AiMechanicModule } from './ai-mechanic/ai-mechanic.module';
 
 @Module({
   imports: [
@@ -32,6 +33,7 @@ import { NotificationsModule } from './notifications/notifications.module';
     DispatchModule,
     ServiceRequestsModule,
     AdminModule,
+    AiMechanicModule,
   ],
   controllers: [HealthController],
 })

@@ -11,6 +11,11 @@ export default () => ({
     email: process.env.ADMIN_EMAIL ?? 'owner@mycar.com',
     password: process.env.ADMIN_PASSWORD ?? 'change-me-admin',
   },
+  anthropic: {
+    // Server-side only: the app never sees this key.
+    apiKey: process.env.ANTHROPIC_API_KEY ?? null,
+    model: process.env.ANTHROPIC_MODEL ?? 'claude-opus-5-5',
+  },
   firebase: {
     // Preferred on cloud hosts (e.g. Render): paste the whole service-account JSON as one env var.
     serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON ?? null,
