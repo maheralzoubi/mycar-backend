@@ -1,0 +1,15 @@
+{
+  "name": "my-car-backend-cloudflare",
+  "private": true,
+  "description": "Runs the backend's Docker image on Cloudflare Containers at api.miqdamcar.live",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail"
+  },
+  "dependencies": {
+    "@cloudflare/containers": "^0.3.7"
+  },
+  "devDependencies": {
+    "wrangler": "^4.176.0"
+  }
+}
